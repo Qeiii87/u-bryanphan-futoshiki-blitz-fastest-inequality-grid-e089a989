@@ -11,6 +11,9 @@ A work queue propagates each shrink immediately:
     so bounds travel through chains of empty cells.
 Search then branches on the open cell with the fewest candidates (MRV),
 breaking ties towards the cell touched by the most inequality clues.
+Before branching, a bit-parallel sweep of every row and column also
+settles hidden singles: a value that fits in only one cell of a unit
+must go there, which prunes most of the search tree.
 """
 
 import os
@@ -23,8 +26,19 @@ sys.setrecursionlimit(10000)
 LOW = [0, 0, 1, 3, 7, 15, 31, 63, 127, 255]
 HIGH = [255, 254, 252, 248, 240, 224, 192, 128, 0, 0]
 
-# Per-size peer tables, built once and reused across the batch.
+# Per-mask tables over all 256 candidate masks (values 1..8), so the
+# hot loops use list lookups instead of bit_length()/bit_count() calls:
+# ABOVE[m] keeps values above m's smallest, BELOW[m] values below m's
+# largest, POPCOUNT[m] is the candidate count, VALUE_TEXT[m] the digit
+# of a settled mask.
+ABOVE = [HIGH[(m & -m).bit_length()] if m else 255 for m in range(256)]
+BELOW = [LOW[m.bit_length()] for m in range(256)]
+POPCOUNT = [m.bit_count() for m in range(256)]
+VALUE_TEXT = [str(m.bit_length()) for m in range(256)]
+
+# Per-size peer/unit tables, built once and reused across the batch.
 _PEERS = {}
+_UNITS = {}
 
 
 def peers_for(n):
@@ -42,6 +56,16 @@ def peers_for(n):
     return peers
 
 
+def units_for(n):
+    """All rows then all columns of an n x n grid, as index tuples."""
+    units = _UNITS.get(n)
+    if units is None:
+        units = [tuple(r * n + c for c in range(n)) for r in range(n)]
+        units += [tuple(r * n + c for r in range(n)) for c in range(n)]
+        _UNITS[n] = units
+    return units
+
+
 def propagate(masks, stack, peers, greater, smaller):
     """Propagate all queued cell shrinks to a fixed point.
 
@@ -52,8 +76,12 @@ def propagate(masks, stack, peers, greater, smaller):
     queued = bytearray(len(masks))
     for i in stack:
         queued[i] = 1
+    push = stack.append
+    pop = stack.pop
+    above = ABOVE
+    below = BELOW
     while stack:
-        i = stack.pop()
+        i = pop()
         queued[i] = 0
         mi = masks[i]
         if mi == 0:
@@ -69,11 +97,11 @@ def propagate(masks, stack, peers, greater, smaller):
                     masks[p] = mp
                     if not queued[p]:
                         queued[p] = 1
-                        stack.append(p)
+                        push(p)
         # Inequality bounds: neighbours above i must beat i's smallest
         # possible value, neighbours below i must stay under i's
         # largest possible value.
-        keep_above = HIGH[(mi & -mi).bit_length()]
+        keep_above = above[mi]
         for j in greater[i]:
             mj = masks[j]
             narrowed = mj & keep_above
@@ -83,8 +111,8 @@ def propagate(masks, stack, peers, greater, smaller):
                 masks[j] = narrowed
                 if not queued[j]:
                     queued[j] = 1
-                    stack.append(j)
-        keep_below = LOW[mi.bit_length()]
+                    push(j)
+        keep_below = below[mi]
         for j in smaller[i]:
             mj = masks[j]
             narrowed = mj & keep_below
@@ -94,18 +122,63 @@ def propagate(masks, stack, peers, greater, smaller):
                 masks[j] = narrowed
                 if not queued[j]:
                     queued[j] = 1
-                    stack.append(j)
+                    push(j)
     return True
 
 
-def search(masks, peers, greater, smaller, degree):
+def hidden_singles(masks, units, full, peers, greater, smaller):
+    """Settle values that fit in only one cell of some row or column.
+
+    For each unit, two bit-parallel counters find the values occurring
+    in exactly one cell: ones holds values seen an odd number of times,
+    twos values seen at least twice, so ones & ~twos is exactly-once.
+    Assigning those cells is propagated, then the sweep repeats until
+    no unit yields a new single.  Returns False on a contradiction
+    (a value with no cell left in some unit).
+    """
+    while True:
+        stack = []
+        for unit in units:
+            ones = 0
+            twos = 0
+            union = 0
+            for i in unit:
+                m = masks[i]
+                union |= m
+                twos |= ones & m
+                ones ^= m
+            if union != full:
+                return False
+            once = ones & ~twos
+            while once:
+                bit = once & -once
+                once ^= bit
+                for i in unit:
+                    if masks[i] & bit:
+                        if masks[i] != bit:
+                            masks[i] = bit
+                            stack.append(i)
+                        break
+                else:
+                    # The only cell that held this value was just
+                    # settled on another one: no solution down here.
+                    return False
+        if not stack:
+            return True
+        if not propagate(masks, stack, peers, greater, smaller):
+            return False
+
+
+def search(masks, peers, greater, smaller, degree, units, full):
     """Depth-first search over propagated masks; returns solved masks."""
+    if not hidden_singles(masks, units, full, peers, greater, smaller):
+        return None
     best = -1
     best_count = 99
     best_degree = -1
     best_mask = 0
     for i, m in enumerate(masks):
-        count = m.bit_count()
+        count = POPCOUNT[m]
         if 1 < count < best_count or (
             count == best_count and degree[i] > best_degree
         ):
@@ -126,7 +199,8 @@ def search(masks, peers, greater, smaller, degree):
         child = masks[:]
         child[best] = bit
         if propagate(child, [best], peers, greater, smaller):
-            solved = search(child, peers, greater, smaller, degree)
+            solved = search(child, peers, greater, smaller, degree,
+                            units, full)
             if solved is not None:
                 return solved
     return None
@@ -150,7 +224,8 @@ def solve_puzzle(n, givens, clues):
     peers = peers_for(n)
     if not propagate(masks, list(range(n * n)), peers, greater, smaller):
         return masks
-    solved = search(masks, peers, greater, smaller, degree)
+    solved = search(masks, peers, greater, smaller, degree,
+                    units_for(n), full)
     return solved if solved is not None else masks
 
 
@@ -183,7 +258,7 @@ def solve_batch(data):
         for r in range(n):
             base = r * n
             row = masks[base:base + n]
-            append(" ".join(str(m.bit_length()) for m in row))
+            append(" ".join(map(VALUE_TEXT.__getitem__, row)))
     return "\n".join(lines) + "\n"
 
 
