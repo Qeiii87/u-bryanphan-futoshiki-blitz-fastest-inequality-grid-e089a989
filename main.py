@@ -192,10 +192,27 @@ def search(masks, peers, greater, smaller, degree, units, full):
                 break
     if best < 0:
         return masks
+    # Least-constraining value first: prefer the value fewest peers
+    # still allow (inequality neighbours count double, as a wrong
+    # bound there cascades).  This cuts the hard puzzles' trees.
+    scored = []
     remaining = best_mask
     while remaining:
         bit = remaining & -remaining
         remaining ^= bit
+        cost = 0
+        for p in peers[best]:
+            if masks[p] & bit:
+                cost += 1
+        for j in greater[best]:
+            if masks[j] & bit:
+                cost += 2
+        for j in smaller[best]:
+            if masks[j] & bit:
+                cost += 2
+        scored.append((cost, bit))
+    scored.sort()
+    for _, bit in scored:
         child = masks[:]
         child[best] = bit
         if propagate(child, [best], peers, greater, smaller):
